@@ -1782,10 +1782,68 @@ function importEmbeddedBook(cardData, charName) {
     return { name: name, entries: entries };
 }
 
-/** 更新卡时：把卡里内嵌的世界书写进 worlds/<书名>.json。
-    ⚠️ 已有的书**条目更多就不覆盖**（多半是你自己加过东西）——
-       宁可不动、并在提示里说清，也不静默清掉你的编辑。 */
-async function importWriteEmbeddedBook(card, charName) {
+/** 卡里内嵌世界书的**备份**（存在扩展设置里，不往 worlds/ 里塞垃圾文件）
+    v1.31.96：以前"旧书条目比卡里多就跳过"，用户反馈「更新角色卡后世界书没被完整替换，
+    只能先存档再自己修」。改成**总是按卡里那版完整替换**，但替换前把旧版整本存这里，
+    世界书页那本书后面会出现「↺ 上一版」可以一键换回来（换回来时当前版又变成备份，可来回）。
+    体积上限 400KB：超过就不备份（只在提示里说清楚），免得把 settings.json 撑爆。 */
+const WB_BACKUP_MAX = 400 * 1024;
+/* ⚠️ 只读时**不要**往设置里塞空对象：世界书页每画一次都会问"这本书有没有备份"，
+   老写法会顺手把 s.wbBackups = {} 建出来 —— 于是没人备份过也留一个空对象在 settings.json 里。
+   readonly=true 时返回临时空对象；真正要写备份时（wbBackupSave）才创建。 */
+function wbBackups(readonly) {
+    const s = getSettings();
+    const ok = s.wbBackups && typeof s.wbBackups === 'object' && !Array.isArray(s.wbBackups);
+    if (ok) return s.wbBackups;
+    if (readonly) return {};
+    s.wbBackups = {};
+    return s.wbBackups;
+}
+/* 备份表空了就把这个键删掉（否则 settings.json 里会留一个 wbBackups: {}） */
+function wbBackupsPrune() {
+    const s = getSettings();
+    if (s.wbBackups && typeof s.wbBackups === 'object' && Object.keys(s.wbBackups).length === 0) {
+        try { delete s.wbBackups; } catch (e) { }
+    }
+}
+function wbBackupSave(book, entries) {
+    try {
+        const json = JSON.stringify(entries || {});
+        if (!json || json.length > WB_BACKUP_MAX) return { ok: false, why: '太大（' + Math.round(json.length / 1024) + 'KB）没备份' };
+        const b = wbBackups();
+        b[book] = { at: Date.now(), n: Object.keys(entries || {}).length, entries: JSON.parse(json) };
+        save();
+        return { ok: true, n: b[book].n };
+    } catch (e) { return { ok: false, why: '备份失败：' + ((e && e.message) || e) }; }
+}
+/** 把某本书换回备份那一版（当前版会自动变成新的备份，所以点错了还能点回来） */
+async function orbWbRestoreBackup(book) {
+    const b = wbBackups(true)[book];
+    if (!b || !b.entries) { toast('《' + book + '》没有备份', 'warning'); return false; }
+    let cur = null;
+    try { cur = await orbDataPost('/api/worldinfo/get', { name: book }); } catch (e) { }
+    const hdrs = () => { const c = getContext() || {}; return Object.assign({ 'Content-Type': 'application/json' }, c.getRequestHeaders ? c.getRequestHeaders() : {}); };
+    try {
+        const r = await fetch('/api/worldinfo/edit', { method: 'POST', headers: hdrs(), body: JSON.stringify({ name: book, data: { entries: b.entries } }), cache: 'no-cache' });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+    } catch (e) {
+        toast('恢复失败：' + ((e && e.message) || e), 'warning');
+        return false;
+    }
+    /* 当前这版存成新备份（可来回切） */
+    if (cur && cur.entries) { wbBackupSave(book, cur.entries); wbBackupsPrune(); }
+    else { delete wbBackups()[book]; save(); }
+    toast('《' + book + '》已换回上一版（' + b.n + ' 条）；刚才那版也留着了，可以再点回来', 'success');
+    try { if (typeof updateWorldInfoList === 'function') await updateWorldInfoList(); } catch (e) { }
+    try { orbWorldList(); } catch (e) { }
+    try { if (orbOpenNow && (orbTab === 'world' || orbTab === 'dlc')) renderOrbPanel(); } catch (e) { }
+    return true;
+}
+
+/** 更新卡时：把卡里内嵌的世界书写进 worlds/<书名>.json —— **完整替换**（不是合并）。
+    v1.31.96 起：不再"条目更多就不覆盖"。替换前把旧版存进 wbBackups，可一键换回。
+    mode='new' 时（刚导入一张新卡）：只有当这本书还不存在才写，同名书已存在就不动。 */
+async function importWriteEmbeddedBook(card, charName, mode) {
     const emb = importEmbeddedBook(card, charName);
     if (!emb) return null;
     const hdrs = () => { const c = getContext() || {}; return Object.assign({ 'Content-Type': 'application/json' }, c.getRequestHeaders ? c.getRequestHeaders() : {}); };
@@ -1793,16 +1851,21 @@ async function importWriteEmbeddedBook(card, charName) {
     try { cur = await orbDataPost('/api/worldinfo/get', { name: emb.name }); } catch (e) { }
     const curN = cur && cur.entries ? Object.keys(cur.entries).length : 0;
     const newN = Object.keys(emb.entries).length;
-    if (curN > newN) {
-        toast('卡里内嵌的世界书《' + emb.name + '》已存在且条目更多（' + curN + ' > ' + newN + ' 条），没覆盖 —— 想用卡里那版就先在酒馆里删掉这本', 'warning');
-        return { name: emb.name, skipped: true, curN: curN, newN: newN };
+    if (mode === 'new' && curN > 0) {
+        toast('（新卡自带的世界书《' + emb.name + '》在库里已经有一本了，没覆盖它）', 'info');
+        return { name: emb.name, skipped: 'exists', curN: curN, newN: newN };
     }
+    /* 旧版先备份（哪怕条目更少也备份：用户可能在别处改过内容） */
+    let bk = { ok: false };
+    if (cur && curN > 0) bk = wbBackupSave(emb.name, cur.entries);
     try {
         const r = await fetch('/api/worldinfo/edit', { method: 'POST', headers: hdrs(), body: JSON.stringify({ name: emb.name, data: { entries: emb.entries } }), cache: 'no-cache' });
         if (!r.ok) throw new Error('HTTP ' + r.status);
-        toast('卡里内嵌的世界书已写入《' + emb.name + '》（' + newN + ' 条）', 'success');
+        const 变化 = curN ? (curN + ' 条 → ' + newN + ' 条') : ('新建 ' + newN + ' 条');
+        toast('卡里的世界书《' + emb.name + '》已按新卡完整替换（' + 变化 + '）'
+            + (bk.ok ? '；旧版已备份，可在世界书里点「上一版」换回' : (curN ? '；' + (bk.why || '旧版没备份') : '')), 'success');
         try { if (typeof updateWorldInfoList === 'function') await updateWorldInfoList(); } catch (e) { }
-        return { name: emb.name, wrote: newN };
+        return { name: emb.name, wrote: newN, curN: curN, backup: bk.ok, replaced: !!curN };
     } catch (e) {
         toast('内嵌世界书写入失败：' + ((e && e.message) || e), 'warning');
         return { name: emb.name, error: String((e && e.message) || e) };
@@ -1869,11 +1932,21 @@ async function importHandleFile(file) {
             }
             /* ③ 卡里**内嵌**的世界书（character_book）：酒馆导入时不会落成世界书，
                   这里替它写一份（新卡换了内嵌内容时，这一步才带得上） */
-            const embRes = await importWriteEmbeddedBook(card, cardName);
+            const embRes = await importWriteEmbeddedBook(card, cardName, 'update');
             if (embRes && embRes.wrote) {
                 try { orbWorldList(); if (orbOpenNow && orbTab === 'world') renderOrbPanel(); } catch (e) { }
             }
         } catch (e) { /* 世界书这步失败不影响导入本身 */ }
+    } else {
+        /* v1.31.96：**新卡**也一样 —— 酒馆导入不会把 character_book 落成世界书，
+           以前只在"更新"时补，所以新导入的卡自带的那本书永远不在世界书列表里。
+           这里只在"书名还不存在"时写；同名书已存在就不动（怕误伤你自己的书）。 */
+        try {
+            const embRes2 = await importWriteEmbeddedBook(card, cardName, 'new');
+            if (embRes2 && embRes2.wrote) {
+                try { orbWorldList(); if (orbOpenNow && orbTab === 'world') renderOrbPanel(); } catch (e) { }
+            }
+        } catch (e) { /* 同上：失败不影响导入 */ }
     }
     return { file: made, updated: !!target, tags: oldTags, lostTags: lostTags, restored: restored };
 }
@@ -4504,7 +4577,7 @@ function bindSettings(root) {
    关键：所有设置项的 data-ssp-* 属性和原来**一模一样**，
    所以 bindSettings() 里那一大段逻辑一行都不用改。
    ========================================================================== */
-const PANEL_VERSION = '1.31.95';   // 面板上显示的版本号（改 manifest 时记得一起改）
+const PANEL_VERSION = '1.31.97';   // 面板上显示的版本号（改 manifest 时记得一起改）
 let panelEl = null;
 
 /** 扁平开关（外面套 label，里面是真 checkbox —— 事件逻辑完全复用老的） */
@@ -9550,6 +9623,11 @@ function orbWorldRowsHTML() {
             /* 这一本书里的条目：点进去看 / 开关 / 改（用户要的"连里面条目也可以开"） */
             + '<span class="ssp-pbtn ssp-wb-open" data-orb-wentries="' + esc(n) + '"'
             + ' title="展开这本书里的条目，逐条开关 / 编辑">📖</span>'
+            /* v1.31.96：卡里内嵌世界书"完整替换"时留下的旧版，点这里换回去（可来回） */
+            + (wbBackups(true)[n]
+                ? '<span class="ssp-pbtn ssp-wb-restore" data-orb-wbrestore="' + esc(n) + '"'
+                    + ' title="换回替换前那一版（备份里有 ' + (wbBackups(true)[n].n || 0) + ' 条；换完当前这版也会留成备份）">↺ 上一版</span>'
+                : '')
             + '</div>'
             + picker
             + '</div>';
@@ -9648,7 +9726,9 @@ function orbWorldHTML() {
     const bar = '<div class="ssp-orb-pfilter">'
         + '<i class="fa-solid fa-magnifying-glass"></i>'
         + '<input class="ssp-inp" type="text" data-orb-wsearch="1" placeholder="搜世界书 / 角色卡" value="' + esc(orbWbSearch) + '">'
-        + (orbWbSearch ? '<span class="ssp-pbtn" data-orb-wclear="1">清除</span>' : '')
+        /* v1.31.97：清除按钮**总是渲染**，只按当前有没有搜索词决定显示 ——
+           否则"第一次输入"时要重建这一行，正好打断输入法拼字 */
+        + '<span class="ssp-pbtn" data-orb-wclear="1"' + (orbWbSearch ? '' : ' style="display:none"') + '>清除</span>'
         + '</div>';
 
     /* 分类标签栏（通用构造器，番外那边共用） */
@@ -15235,16 +15315,21 @@ function bindOrb() {
     });
 
     /* 世界书页搜索。
-       ⚠️ 这里跟番外/面具页不一样，**整页重画**而不是只换列表：
-       分类标签栏上的计数（共 N 本）和上面那行「筛出 X / Y」都得跟着搜索词变，
-       只换列表的话标签栏会停在旧数字上（自己踩过）。代价是输入框会失焦一次。 */
+       v1.31.97【用户报的 bug：搜世界书时输入法弹不出来 / 打不了中文】
+       原来这里**整页重画**（还给输入框补了一次 focus + setSelectionRange），
+       结果每敲一个字输入框节点就被销毁重建 → 输入法的候选框直接断掉，中文根本打不进去。
+       现在只换列表那一块（#ssp_orb_world_list），输入框节点原地不动；
+       顺带发现"分类标签栏的计数会跟着搜索变"是当年写错的判断 —— 那些计数是**按分类统计总数**，
+       跟搜索词无关，所以只刷列表就够了。 */
     document.addEventListener('input', ev => {
         const el = (ev.composedPath && ev.composedPath()[0]) || ev.target;
         if (!el || !el.dataset || el.dataset.orbWsearch === undefined) return;
         orbWbSearch = el.value || '';
-        renderOrbPanel();
-        const again = document.querySelector('[data-orb-wsearch]');
-        if (again) { try { again.focus(); again.setSelectionRange(again.value.length, again.value.length); } catch (e) { } }
+        const box = document.getElementById('ssp_orb_world_list');
+        if (box) { try { box.innerHTML = orbWorldRowsHTML(); } catch (e) { } }
+        /* 「清除」按钮：只切显示，不重建行（否则又是在输入法拼字期间动 DOM） */
+        const clr = document.querySelector('#ssp_orb_panel [data-orb-wclear]');
+        if (clr) clr.style.display = orbWbSearch ? '' : 'none';
     });
 
     /* 世界书栏「条目页」搜索 */
@@ -15791,6 +15876,27 @@ function bindOrb() {
         /* 世界书栏：展开某本书里的条目 / 从条目页返回 / 条目增删改 */
         const wOpen = t.closest('[data-orb-wentries]');
         if (wOpen) { orbWbOpenEntries(wOpen.dataset.orbWentries); return; }
+        /* v1.31.96：「↺ 上一版」（卡里内嵌世界书完整替换时留的备份）—— 先确认再换 */
+        const wbRestore = t.closest('[data-orb-wbrestore]');
+        if (wbRestore) {
+            const nm = wbRestore.dataset.orbWbrestore || '';
+            const bk = (wbBackups(true)[nm] || {});
+            try {
+                const ctx0 = getContext() || {};
+                if (typeof ctx0.callGenericPopup === 'function') {
+                    ctx0.callGenericPopup('把《<b>' + esc(nm) + '</b>》换回替换前那一版（' + (bk.n || 0) + ' 条）？<br>'
+                        + '<i style="opacity:.65">当前这版不会丢，会变成新的备份，可以再点回来。</i>',
+                        (ctx0.POPUP_TYPE && ctx0.POPUP_TYPE.CONFIRM) || 2, '', { okButton: '换回去', cancelButton: '算了' })
+                        .then(r => {
+                            if (r !== (ctx0.POPUP_RESULT && ctx0.POPUP_RESULT.AFFIRMATIVE) && r !== 1) return;
+                            orbWbRestoreBackup(nm);
+                        });
+                } else {
+                    orbWbRestoreBackup(nm);
+                }
+            } catch (e) { toast('恢复失败：' + (e && e.message), 'warning'); }
+            return;
+        }
         if (t.closest('[data-orb-wback2]')) { orbWbCloseEntries(); renderOrbPanel(); return; }
         if (t.closest('[data-orb-enerefresh]')) { orbWbEntriesFetch(orbWbEntriesBook); return; }
         if (t.closest('[data-orb-eneclear]')) { orbWbEntrySearch = ''; renderOrbPanel(); return; }
@@ -16586,7 +16692,8 @@ if (globalThis.__SSP_TEST__) {
         importMergeOn, importNorm, importNameFromFile, importCardName, importCardData, importFindMatch, importPost,
         importRefresh, importTagsOf, importAsk, importHandleFile, onImportFileChange, onUrlImportClick,
         bindImportMerge, restoreImportMerge, importMatchReason, importTextSim, importSimThreshold, IMPORT_SIM_DEFAULT,
-        importSnapshotExtras, importRestoreExtras, importDiffHTML,
+        importSnapshotExtras, importRestoreExtras, importDiffHTML, importEmbeddedBook, importWriteEmbeddedBook,
+        orbWbRestoreBackup, wbBackups, wbBackupSave, wbBackupsPrune,
         ORB_DATA_CATS, orbDataPickOf, orbDataPicked, orbDataHTML, orbDataBuild, orbDataExport,
         orbDataSafe, orbDataFmtSize, orbDataReadme, orbDataArr, orbDataNameOf, orbDataZipCtor, orbDataPick,
         orbDataPost, orbDataBlob, getSettings,
