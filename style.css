@@ -1882,3 +1882,16 @@ select.ssp-ch-inp { cursor: pointer; padding-right: 6px !important; }
 .ssp-fb-row b { flex: 0 0 auto; font-weight: 600; opacity: .6; font-family: Consolas, monospace; font-size: 10px; }
 .ssp-fb-row span { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; opacity: .9; }
 .ssp-fb-row.none { opacity: .5; cursor: default; }
+/* ---------- v1.31.98 手机键盘：面板进「键盘模式」 ----------
+   软键盘一开，fixed + transform 居中的弹层没法被浏览器"滚进视野"，
+   于是刚聚焦就收键盘。这里把它改成贴顶 + 高度按可视区扣掉键盘，里面照常滚。 */
+#ssp_orb_root.ssp-kb-open .ssp-orb-panel {
+    position: fixed;
+    top: calc(var(--ssp-vv-top, 0px) + 6px);
+    left: 50%;
+    transform: translateX(-50%);
+    max-height: calc(var(--ssp-vv-h, 100vh) - 12px);
+    height: auto;
+}
+#ssp_orb_root.ssp-kb-open .ssp-orb-mask { display: none; }
+.ssp-orb-body { touch-action: pan-y; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }

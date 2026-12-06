@@ -4577,7 +4577,7 @@ function bindSettings(root) {
    关键：所有设置项的 data-ssp-* 属性和原来**一模一样**，
    所以 bindSettings() 里那一大段逻辑一行都不用改。
    ========================================================================== */
-const PANEL_VERSION = '1.31.97';   // 面板上显示的版本号（改 manifest 时记得一起改）
+const PANEL_VERSION = '1.31.98';   // 面板上显示的版本号（改 manifest 时记得一起改）
 let panelEl = null;
 
 /** 扁平开关（外面套 label，里面是真 checkbox —— 事件逻辑完全复用老的） */
@@ -4849,6 +4849,12 @@ function sspIntegrityProbe() {
             : (orbBuiltOk ? '★ 球开着但面板没建' : '☆ 悬浮球是关着的，面板还没建（正常）'));
     sspCk(L, cks, '口袋根 #ssp_orb_root', orbRoot.exists || !orbBuiltOk,
         orbRoot.exists ? '' : (orbBuiltOk ? '★ 球开着但根没建' : '☆ 悬浮球是关着的，还没建（正常）'));
+
+    /* ---------- 6.5 输入焦点（手机键盘排错用：点完搜索框再跑这个检查） ---------- */
+    L.push('');
+    L.push('── 6.5 输入焦点（最近 ' + SSP_FOCUS_LOG.length + ' 条）──');
+    if (SSP_FOCUS_LOG.length) SSP_FOCUS_LOG.forEach(x => L.push('  ' + x));
+    else L.push('  （还没记录 —— 在手机上点一下搜索框，再回来跑这个检查）');
 
     /* ---------- 7. 本页报错 ---------- */
     L.push('');
@@ -9679,7 +9685,7 @@ function orbWbEntriesHTML() {
     const q = orbWbEntrySearch || '';
     const bar = '<div class="ssp-orb-pfilter">'
         + '<i class="fa-solid fa-magnifying-glass"></i>'
-        + '<input class="ssp-inp" type="text" data-orb-enesearch="1" placeholder="搜条目（标题 / 正文 / 触发词）" value="' + esc(q) + '">'
+        + '<input class="ssp-inp" type="text" inputmode="search" enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck="false" data-orb-enesearch="1" placeholder="搜条目（标题 / 正文 / 触发词）" value="' + esc(q) + '">'
         + (q ? '<span class="ssp-pbtn" data-orb-eneclear="1">清除</span>' : '')
         + '</div>';
     const head = '<div class="ssp-orb-bindhead">'
@@ -9725,7 +9731,7 @@ function orbWorldHTML() {
 
     const bar = '<div class="ssp-orb-pfilter">'
         + '<i class="fa-solid fa-magnifying-glass"></i>'
-        + '<input class="ssp-inp" type="text" data-orb-wsearch="1" placeholder="搜世界书 / 角色卡" value="' + esc(orbWbSearch) + '">'
+        + '<input class="ssp-inp" type="text" inputmode="search" enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck="false" data-orb-wsearch="1" placeholder="搜世界书 / 角色卡" value="' + esc(orbWbSearch) + '">'
         /* v1.31.97：清除按钮**总是渲染**，只按当前有没有搜索词决定显示 ——
            否则"第一次输入"时要重建这一行，正好打断输入法拼字 */
         + '<span class="ssp-pbtn" data-orb-wclear="1"' + (orbWbSearch ? '' : ' style="display:none"') + '>清除</span>'
@@ -14949,9 +14955,70 @@ function bindWbFocusWatch() {
 let orbGhostUntil = 0;
 let orbGhostScope = '';
 
+/** v1.31.98【手机上的世界书搜索】面板是 fixed + transform 居中的弹层：
+    手机上软键盘一开，浏览器想"把输入框滚进可视区"却滚不动这个弹层（它不跟文档滚），
+    于是刚聚焦就把键盘收掉 —— 用户看到的就是"点一下键盘闪一下就没了 / 打不了字"。
+    对策：键盘一开就把面板切成「键盘模式」—— 贴到可视区顶部、高度按 visualViewport 扣掉键盘、
+    里面照常滚动。纯布局，不动任何数据。 */
+var sspKbOpen = false;
+/* 手机上查「键盘闪一下就没了」时，最缺的是"聚焦之后到底发生了什么"。
+   记最近 12 条焦点/视口事件（只在内存里，不写设置），「一键诊断」会列出来。 */
+var SSP_FOCUS_LOG = [];
+function sspFocusLog(what) {
+    try {
+        const t = new Date().toLocaleTimeString();
+        const ae = document.activeElement;
+        let who = '无';
+        if (ae) {
+            who = ae.id || String(ae.tagName || '');
+            try { if (ae.getAttribute && ae.getAttribute('data-orb-wsearch') !== null) who += '[搜世界书]'; } catch (e) { }
+            try { if (ae.getAttribute && ae.getAttribute('data-orb-enesearch') !== null) who += '[搜条目]'; } catch (e) { }
+        }
+        SSP_FOCUS_LOG.push(t + ' ' + what + ' → 焦点:' + who + (sspKbOpen ? '（键盘开着）' : ''));
+        if (SSP_FOCUS_LOG.length > 12) SSP_FOCUS_LOG.shift();
+    } catch (e) { }
+}
+function sspKbApply() {
+    const vv = window.visualViewport;
+    if (!vv) return false;
+    const kb = Math.max(0, Math.round((window.innerHeight || 0) - vv.height - vv.offsetTop));
+    const open = kb > 80;                     /* 小于 80px 多半是地址栏伸缩，不算键盘 */
+    const root = document.getElementById('ssp_orb_root');
+    if (root) {
+        root.classList.toggle('ssp-kb-open', open);
+        root.style.setProperty('--ssp-vv-h', Math.round(vv.height) + 'px');
+        root.style.setProperty('--ssp-vv-top', Math.round(vv.offsetTop) + 'px');
+    }
+    sspKbOpen = open;
+    return open;
+}
+function sspKbWatch() {
+    if (sspKbWatch.done) return false;
+    sspKbWatch.done = true;
+    try {
+        const vv = window.visualViewport;
+        if (vv) {
+            vv.addEventListener('resize', () => { try { sspKbApply(); sspFocusLog('vv resize ' + Math.round(vv.height)); } catch (e) { } });
+            vv.addEventListener('scroll', () => { try { sspKbApply(); } catch (e) { } });
+        }
+        /* 聚焦到面板里的输入框时先摆一次：有的浏览器 vv 事件晚一拍，先摆好再让键盘起来 */
+        document.addEventListener('focusout', ev => { const t0 = ev.target; if (t0 && t0.closest && t0.closest('#ssp_orb_panel')) sspFocusLog('focusout'); }, true);
+        document.addEventListener('focusin', ev => {
+            const t = ev.target;
+            if (!t || !t.closest || !t.closest('#ssp_orb_panel')) return;
+            const tag = String(t.tagName || '').toUpperCase();
+            if (tag !== 'INPUT' && tag !== 'TEXTAREA') return;
+            try { sspKbApply(); } catch (e) { }
+            sspFocusLog('focusin');
+        }, true);
+    } catch (e) { }
+    return true;
+}
+
 function bindOrb() {
     if (bindOrb.done) return false;
     bindOrb.done = true;
+    try { sspKbWatch(); } catch (e) { }
     const getBall = () => document.getElementById('ssp_orb');
     let dragging = false, moved = false, sx = 0, sy = 0, ox = 0, oy = 0;
 
@@ -16820,6 +16887,7 @@ if (globalThis.__SSP_TEST__) {
         orbOnCharChanged, protectSkinAfterThemeChange, cardImportantify,
         get orbLastCharId() { return orbLastCharId; }, set orbLastCharId(v) { orbLastCharId = v; },
         get orbWbBinding() { return orbWbBinding; }, set orbWbBinding(v) { orbWbBinding = v; },
+        sspKbApply, sspKbWatch, get sspKbOpen() { return sspKbOpen; },
         get orbWbSearch() { return orbWbSearch; }, set orbWbSearch(v) { orbWbSearch = v; },
         get orbWbLastKey() { return orbWbLastKey; }, set orbWbLastKey(v) { orbWbLastKey = v; },
         mountSettingsPanel, openSettingsPanel, closeSettingsPanel, panelOpen, settingsPanelHTML, bindSettings, refreshCardSection, trimListCreatorNotes,
