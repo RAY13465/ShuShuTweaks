@@ -4577,7 +4577,7 @@ function bindSettings(root) {
    关键：所有设置项的 data-ssp-* 属性和原来**一模一样**，
    所以 bindSettings() 里那一大段逻辑一行都不用改。
    ========================================================================== */
-const PANEL_VERSION = '1.31.98';   // 面板上显示的版本号（改 manifest 时记得一起改）
+const PANEL_VERSION = '1.31.99';   // 面板上显示的版本号（改 manifest 时记得一起改）
 let panelEl = null;
 
 /** 扁平开关（外面套 label，里面是真 checkbox —— 事件逻辑完全复用老的） */
@@ -14926,6 +14926,7 @@ function bindWbWatch() {
 function orbWbReread(why) {
     try {
         if (!orbOpenNow) return false;
+        if (sspTypingInPanel()) return false;   // v1.31.99：正在面板里打字就别重画（否则输入框被拆、键盘收掉）
         if (orbTab === 'dlc') { orbDlcFetch(); return true; }
         if (orbTab !== 'world') return false;
         if (orbWbEntriesBook) { orbWbEntriesFetch(orbWbEntriesBook); return true; }
@@ -14961,6 +14962,27 @@ let orbGhostScope = '';
     对策：键盘一开就把面板切成「键盘模式」—— 贴到可视区顶部、高度按 visualViewport 扣掉键盘、
     里面照常滚动。纯布局，不动任何数据。 */
 var sspKbOpen = false;
+/** 用户此刻是不是正在面板里打字（输入框/文本域/下拉/可编辑区有焦点）。
+    ⚠️ 手机上「软键盘一开」会同时带来 resize 和 window focus 两个事件，
+    而这两条路原来都会**整页重画面板**（见下面的 resize 监听和 orbWbReread）——
+    重画会把正在输入的输入框销毁，键盘立刻收掉。用户看到的就是"点一下、闪一下、打不了字"。
+    这两个判定就是给那两条路装的闸门：正在打字时一律不重画。 */
+function sspTypingInPanel() {
+    try {
+        const ae = document.activeElement;
+        if (!ae || !ae.closest || !ae.closest('#ssp_orb_panel')) return false;
+        const tag = String(ae.tagName || '').toUpperCase();
+        return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || ae.isContentEditable === true;
+    } catch (e) { return false; }
+}
+/** 软键盘是不是开着（visualViewport 被顶掉 > 80px） */
+function sspKeyboardOpen() {
+    try {
+        const vv = window.visualViewport;
+        if (!vv) return false;
+        return (window.innerHeight - vv.height - vv.offsetTop) > 80;
+    } catch (e) { return false; }
+}
 /* 手机上查「键盘闪一下就没了」时，最缺的是"聚焦之后到底发生了什么"。
    记最近 12 条焦点/视口事件（只在内存里，不写设置），「一键诊断」会列出来。 */
 var SSP_FOCUS_LOG = [];
@@ -15071,8 +15093,8 @@ function bindOrb() {
                     }
                     if (!orbOpenNow) return;
                     /* 刷两次：事件刚发时酒馆可能还没把选中状态落下来 */
-                    setTimeout(() => { if (orbOpenNow) renderOrbPanel(); }, 60);
-                    setTimeout(() => { if (orbOpenNow) renderOrbPanel(); }, 400);
+                    setTimeout(() => { if (orbOpenNow && !sspTypingInPanel()) renderOrbPanel(); }, 60);
+                    setTimeout(() => { if (orbOpenNow && !sspTypingInPanel()) renderOrbPanel(); }, 400);
                 });
             });
             bindOrb.eventsBound = true;
@@ -15091,6 +15113,8 @@ function bindOrb() {
             let rzTimer = 0;
             globalThis.addEventListener?.('resize', () => {
                 if (!orbOpenNow) return;
+                /* v1.31.99：手机上软键盘一开也会发 resize —— 这时候重画＝把输入框拆了，键盘跟着收掉 */
+                if (sspTypingInPanel() || sspKeyboardOpen()) return;
                 try { globalThis.clearTimeout(rzTimer); } catch (e) { }
                 rzTimer = globalThis.setTimeout?.(() => {
                     orbTabSqueeze.clear();
